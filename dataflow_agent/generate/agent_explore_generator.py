@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -84,6 +84,14 @@ class AgentExploreGenerator(OperatorABC):
             before feeding it back into context (guards the context window).
         validate_tool_names: Reject tool calls not in the sandbox's catalog,
             recording them as ``invalid_tool`` steps so the agent self-corrects.
+        verifier: Optional callable invoked on terminal actions (``finish`` or
+            ``ToolResult.is_final``) BEFORE session teardown:
+            ``verifier(task=..., final_answer=..., steps=..., sandbox=..., worker_id=...)``
+            returning ``bool`` or ``{"passed": bool, ...}``.
+        require_verification: When True, calling ``finish`` never marks
+            ``success=True`` unless ``verifier`` or ``sandbox.verify()``
+            returns an explicit passing verdict. Defaults to False for backward
+            compatibility.
     """
 
     def __init__(
@@ -97,6 +105,8 @@ class AgentExploreGenerator(OperatorABC):
         include_tool_catalog: bool = True,
         max_observation_chars: int = 8000,
         validate_tool_names: bool = True,
+        verifier: Optional[Callable[..., Any]] = None,
+        require_verification: bool = False,
     ):
         self.logger = get_logger()
         self.llm_serving = llm_serving
@@ -116,6 +126,8 @@ class AgentExploreGenerator(OperatorABC):
         # advertised catalog (recorded as an invalid_tool step instead of being
         # blindly forwarded). Disable if you advertise tools out-of-band.
         self.validate_tool_names = validate_tool_names
+        self.verifier = verifier
+        self.require_verification = require_verification
 
     @staticmethod
     def get_desc(lang: str = "zh"):
@@ -152,35 +164,127 @@ class AgentExploreGenerator(OperatorABC):
     def _extract_json(text: str) -> Optional[Dict[str, Any]]:
         """Best-effort extraction of a single JSON action object from LLM text.
 
-        Handles bare JSON, ```json fenced blocks, and trailing prose by
-        scanning for the first balanced ``{...}`` object.
+        Handles bare JSON, ```json fenced blocks, braces embedded inside JSON
+        string literals (e.g. code/JSON payloads in ``write_file``), and
+        trailing prose via :meth:`json.JSONDecoder.raw_decode`.
         """
         if not text:
             return None
-        # strip markdown fences if present
-        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-        candidate = fenced.group(1) if fenced else None
-        if candidate is None:
-            # find first balanced brace block
-            start = text.find("{")
+        decoder = json.JSONDecoder()
+        for m in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL):
+            block = m.group(1).strip()
+            start = block.find("{")
+            if start != -1:
+                try:
+                    obj, _ = decoder.raw_decode(block, start)
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError:
+                    pass
+        pos = 0
+        while True:
+            start = text.find("{", pos)
             if start == -1:
                 return None
-            depth = 0
-            for i in range(start, len(text)):
-                if text[i] == "{":
-                    depth += 1
-                elif text[i] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        candidate = text[start : i + 1]
-                        break
-        if candidate is None:
+            try:
+                obj, _ = decoder.raw_decode(text, start)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+            pos = start + 1
+
+    @staticmethod
+    def _normalize_verdict(raw: Any, source: str) -> Optional[Dict[str, Any]]:
+        """Normalize a verifier return value (bool or dict) into a verdict dict."""
+        if raw is None:
             return None
-        try:
-            obj = json.loads(candidate)
-            return obj if isinstance(obj, dict) else None
-        except json.JSONDecodeError:
-            return None
+        if isinstance(raw, bool):
+            return {"passed": raw, "source": source}
+        if isinstance(raw, dict):
+            verdict = dict(raw)
+            if "passed" in verdict:
+                verdict["passed"] = bool(verdict["passed"])
+            elif "success" in verdict:
+                verdict["passed"] = bool(verdict["success"])
+            else:
+                verdict["passed"] = False
+            verdict.setdefault("source", source)
+            return verdict
+        return {"passed": bool(raw), "source": source, "raw": raw}
+
+    def _verify_terminal(
+        self,
+        task: str,
+        final_answer: Any,
+        steps: List[Dict[str, Any]],
+        worker_id: Optional[str],
+        *,
+        tool_ok: bool = True,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Evaluate terminal success BEFORE session teardown / branch rollback.
+
+        Resolution order:
+        1. Failed terminal tool call (``tool_ok=False``) -> ``success=False``.
+        2. Explicit ``self.verifier`` callback (if configured).
+        3. ``self.sandbox.verify(...)`` hook (if non-None).
+        4. If ``require_verification=True`` and neither returned a verdict ->
+           ``success=False`` (prevents unverified ``finish`` reward hacking).
+        5. Otherwise preserve legacy ``success=True`` behavior.
+        """
+        if not tool_ok:
+            return False, {
+                "passed": False,
+                "source": "tool_error",
+                "reason": "terminal_tool_failed",
+            }
+
+        if self.verifier is not None:
+            try:
+                raw = self.verifier(
+                    task=task,
+                    final_answer=final_answer,
+                    steps=steps,
+                    sandbox=self.sandbox,
+                    worker_id=worker_id,
+                )
+                verdict = self._normalize_verdict(raw, "verifier")
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning(f"[AgentExploreGenerator] verifier failed: {exc}")
+                verdict = {
+                    "passed": False,
+                    "source": "verifier",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            if verdict is not None:
+                return bool(verdict["passed"]), verdict
+
+        if self.sandbox is not None and hasattr(self.sandbox, "verify"):
+            try:
+                raw = self.sandbox.verify(
+                    self.domain,
+                    worker_id=worker_id,
+                    final_answer=final_answer,
+                    steps=steps,
+                )
+                verdict = self._normalize_verdict(raw, "sandbox.verify")
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning(f"[AgentExploreGenerator] sandbox.verify failed: {exc}")
+                verdict = {
+                    "passed": False,
+                    "source": "sandbox.verify",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            if verdict is not None:
+                return bool(verdict["passed"]), verdict
+
+        if self.require_verification:
+            return False, {
+                "passed": False,
+                "source": "require_verification",
+                "reason": "no_verifier_configured",
+            }
+        return True, None
 
     def _list_tools(self) -> List["ToolSchema"]:
         """Fetch the sandbox tool catalog, degrading to [] on failure."""
@@ -240,6 +344,7 @@ class AgentExploreGenerator(OperatorABC):
         steps: List[Dict[str, Any]] = []
         final_answer: Optional[str] = None
         success = False
+        verification: Optional[Dict[str, Any]] = None
         # running conversation context fed back to the LLM each turn
         history = f"Task: {task}\n"
 
@@ -274,12 +379,14 @@ class AgentExploreGenerator(OperatorABC):
 
                 if tool == _FINISH_TOOL:
                     final_answer = args.get("answer")
-                    success = True
                     steps.append({
                         "thought": thought,
                         "action": {"tool": tool, "args": args},
                         "observation": {"answer": final_answer},
                     })
+                    success, verification = self._verify_terminal(
+                        task, final_answer, steps, worker_id
+                    )
                     break
 
                 # Reject hallucinated tool names instead of forwarding them to
@@ -318,19 +425,27 @@ class AgentExploreGenerator(OperatorABC):
                     f"\nobservation: {obs_str}"
                 )
                 if result.is_final:
-                    success = True
+                    if (final_answer is None and isinstance(result.observation, dict)
+                            and "answer" in result.observation):
+                        final_answer = result.observation.get("answer")
+                    success, verification = self._verify_terminal(
+                        task, final_answer, steps, worker_id, tool_ok=result.ok
+                    )
                     break
         finally:
             if session_id is not None:
                 self.sandbox.destroy_session(self.domain, worker_id=worker_id)
 
-        return {
+        trajectory = {
             "task": task,
             "steps": steps,
             "final_answer": final_answer,
             "num_steps": len(steps),
             "success": success,
         }
+        if verification is not None:
+            trajectory["verification"] = verification
+        return trajectory
 
     # ------------------------------------------------------------------ #
     # operator entrypoint

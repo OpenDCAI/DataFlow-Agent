@@ -150,6 +150,59 @@ class SandboxClientABC(ABC):
         """Destroy a previously created session. No-op by default."""
         return None
 
+    # ---- optional branching snapshot & verification hooks ----
+
+    def snapshot(
+        self,
+        domain: str,
+        *,
+        worker_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Capture a rollbackable state snapshot for ``worker_id``.
+
+        Stateful backends that support tree exploration should override this
+        and :meth:`restore` so sibling branches do not pollute each other.
+        Returns a backend-specific snapshot id, or ``None`` if unsupported.
+        """
+        return None
+
+    def restore(
+        self,
+        domain: str,
+        snapshot_id: str,
+        *,
+        worker_id: Optional[str] = None,
+    ) -> None:
+        """Restore ``worker_id`` state to a previously captured ``snapshot_id``."""
+        return None
+
+    def discard_snapshot(
+        self,
+        domain: str,
+        snapshot_id: str,
+        *,
+        worker_id: Optional[str] = None,
+    ) -> None:
+        """Release any resources associated with ``snapshot_id``. No-op by default."""
+        return None
+
+    def verify(
+        self,
+        domain: str,
+        *,
+        worker_id: Optional[str] = None,
+        final_answer: Any = None,
+        steps: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Optionally verify terminal artifacts while the session is still live.
+
+        Return ``None`` when the backend performs no built-in verification
+        (preserving legacy ``finish`` semantics). Otherwise return a verdict
+        dict with at least ``{"passed": bool}`` (and optional ``score``,
+        ``verdict``, ``details``).
+        """
+        return None
+
     def new_worker_id(self) -> str:
         """Mint a fresh worker id for thread/session isolation."""
         import uuid

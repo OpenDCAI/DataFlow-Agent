@@ -44,8 +44,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .base import SandboxClientABC, ToolResult, ToolSchema
 
@@ -106,6 +107,9 @@ class CodingSandboxClient(SandboxClientABC):
         self.python_executable = python_executable or sys.executable
         # worker_id -> absolute workspace path
         self._workspaces: Dict[str, str] = {}
+        # snapshot_id -> (worker_id, snapshot directory path)
+        self._snapshots: Dict[str, Tuple[str, str]] = {}
+        self._lock = threading.Lock()
 
         # Belt-and-suspenders: even if destroy_session/close are never reached
         # (crash, KeyboardInterrupt), don't leak the auto-created temp root.
@@ -173,16 +177,81 @@ class CodingSandboxClient(SandboxClientABC):
             os.makedirs(os.path.dirname(dst) or ws, exist_ok=True)
             with open(dst, "w", encoding="utf-8") as f:
                 f.write(content)
-        self._workspaces[wid] = ws
+        with self._lock:
+            self._workspaces[wid] = ws
         return ws
 
     def destroy_session(self, domain, *, worker_id=None) -> None:
         if worker_id is None:
             return None
-        ws = self._workspaces.pop(worker_id, None)
+        with self._lock:
+            ws = self._workspaces.pop(worker_id, None)
+            stale_snaps = [
+                sid for sid, (wid, _) in self._snapshots.items()
+                if wid == worker_id
+            ]
+            snap_dirs = [self._snapshots.pop(sid)[1] for sid in stale_snaps]
+        for sdir in snap_dirs:
+            shutil.rmtree(sdir, ignore_errors=True)
         if ws and os.path.isdir(ws):
             shutil.rmtree(ws, ignore_errors=True)
         return None
+
+    def get_workspace(self, worker_id: Optional[str]) -> Optional[str]:
+        """Return the live workspace directory for ``worker_id``, if any."""
+        if worker_id is None:
+            return None
+        with self._lock:
+            return self._workspaces.get(worker_id)
+
+    def snapshot(self, domain, *, worker_id=None) -> Optional[str]:
+        """Copy the worker's workspace directory to an isolated snapshot."""
+        if worker_id is None:
+            return None
+        with self._lock:
+            ws = self._workspaces.get(worker_id)
+        if not ws or not os.path.isdir(ws):
+            return None
+        snap_id = f"snap_{uuid.uuid4().hex[:12]}"
+        snap_dir = os.path.join(self.root, "_snapshots", snap_id)
+        os.makedirs(os.path.dirname(snap_dir), exist_ok=True)
+        shutil.copytree(ws, snap_dir)
+        with self._lock:
+            self._snapshots[snap_id] = (worker_id, snap_dir)
+        return snap_id
+
+    def restore(self, domain, snapshot_id: str, *, worker_id=None) -> None:
+        """Reset the worker's workspace contents back to ``snapshot_id``."""
+        with self._lock:
+            entry = self._snapshots.get(snapshot_id)
+            if entry is None:
+                raise ValueError(f"unknown snapshot_id: {snapshot_id}")
+            snap_wid, snap_dir = entry
+            if worker_id is not None and worker_id != snap_wid:
+                raise ValueError(
+                    f"snapshot '{snapshot_id}' belongs to worker '{snap_wid}', "
+                    f"not '{worker_id}'"
+                )
+            ws = self._workspaces.get(snap_wid)
+        if not ws or not os.path.isdir(ws):
+            raise ValueError(f"workspace for worker '{snap_wid}' does not exist")
+        if not os.path.isdir(snap_dir):
+            raise ValueError(f"snapshot directory missing for '{snapshot_id}'")
+        for name in os.listdir(ws):
+            target = os.path.join(ws, name)
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)
+        shutil.copytree(snap_dir, ws, dirs_exist_ok=True)
+
+    def discard_snapshot(self, domain, snapshot_id: str, *, worker_id=None) -> None:
+        """Delete a previously captured snapshot directory."""
+        with self._lock:
+            entry = self._snapshots.pop(snapshot_id, None)
+        if entry is not None:
+            _, snap_dir = entry
+            shutil.rmtree(snap_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------ #
     # path safety
@@ -303,7 +372,16 @@ class CodingSandboxClient(SandboxClientABC):
         return ToolResult(ok=True, observation=observation)
 
     def close(self) -> None:
-        # best-effort cleanup of any lingering workspaces + the root
-        for ws in list(self._workspaces.values()):
+        # best-effort cleanup of any lingering workspaces + snapshots
+        with self._lock:
+            workspaces = list(self._workspaces.values())
+            snapshots = [sdir for _, sdir in self._snapshots.values()]
+            self._workspaces.clear()
+            self._snapshots.clear()
+        for ws in workspaces:
             shutil.rmtree(ws, ignore_errors=True)
-        self._workspaces.clear()
+        for sdir in snapshots:
+            shutil.rmtree(sdir, ignore_errors=True)
+        snap_root = os.path.join(self.root, "_snapshots")
+        if os.path.isdir(snap_root):
+            shutil.rmtree(snap_root, ignore_errors=True)
