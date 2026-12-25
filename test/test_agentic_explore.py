@@ -995,5 +995,216 @@ def test_sharded_run_resumes():
     assert calls["n"] == 3  # run_shard not called again
 
 
+# --------------------------------------------------------------------------- #
+# Snapshot isolation across tree branches & verifier-gated finish
+# --------------------------------------------------------------------------- #
+def test_extract_json_handles_braces_in_strings():
+    payload = (
+        '{"thought": "write brace", "tool": "write_file", '
+        '"args": {"path": "a.py", "content": "x = \'}\'"}}'
+    )
+    obj = AgentExploreGenerator._extract_json(payload)
+    assert obj is not None
+    assert obj["tool"] == "write_file"
+    assert obj["args"]["content"] == "x = '}'"
+
+
+def test_coding_sandbox_snapshot_restore_isolation():
+    sb = CodingSandboxClient(seed_files={"state.txt": "v0"}, allow_shell=False)
+    wid = sb.new_worker_id()
+    sb.create_session("coding", worker_id=wid)
+    snap = sb.snapshot("coding", worker_id=wid)
+    assert snap is not None
+
+    # Mutate existing file and add a stray file
+    sb.execute("write_file", {"path": "state.txt", "content": "branch_A"}, worker_id=wid)
+    sb.execute("write_file", {"path": "stray.txt", "content": "leaked"}, worker_id=wid)
+    assert sb.execute("read_file", {"path": "state.txt"}, worker_id=wid).observation["content"] == "branch_A"
+
+    # Restore rolls back both mutations and deletes stray files
+    sb.restore("coding", snap, worker_id=wid)
+    assert sb.execute("read_file", {"path": "state.txt"}, worker_id=wid).observation["content"] == "v0"
+    assert not sb.execute("read_file", {"path": "stray.txt"}, worker_id=wid).ok
+
+    sb.discard_snapshot("coding", snap, worker_id=wid)
+    sb.destroy_session("coding", worker_id=wid)
+
+
+def test_tree_generator_isolates_sibling_branches_on_stateful_sandbox():
+    """Sibling branches on CodingSandboxClient must not observe each other's writes."""
+    class _BranchingWriteReadLLM(LLMServingABC):
+        def generate_from_input(self, user_inputs, system_prompt=""):
+            out = []
+            # Root call (batch of 2): branch A writes & pollutes; branch B reads original
+            if all("observation:" not in ui for ui in user_inputs):
+                return [
+                    json.dumps({"thought": "mutate", "tool": "write_file",
+                                "args": {"path": "data.txt", "content": "POLLUTED"}}),
+                    json.dumps({"thought": "inspect", "tool": "read_file",
+                                "args": {"path": "data.txt"}}),
+                ][: len(user_inputs)]
+            for _ in user_inputs:
+                out.append(json.dumps({"thought": "done", "tool": "finish",
+                                       "args": {"answer": "done"}}))
+            return out
+
+        def start_serving(self):
+            pass
+
+        def cleanup(self):
+            pass
+
+    sb = CodingSandboxClient(seed_files={"data.txt": "CLEAN"}, allow_shell=False)
+    storage = _make_storage([{"query": "check isolation"}])
+    op = AgentExploreTreeGenerator(
+        llm_serving=_BranchingWriteReadLLM(),
+        sandbox=sb,
+        domain="coding",
+        max_depth=2,
+        branching_factor=2,
+        max_children=2,
+        max_nodes=10,
+        max_workers=1,
+    )
+    op.run(storage.step(), input_key="query", output_key="tree")
+    rec = storage.step().read(output_type="dataframe")["tree"].iloc[0]
+    if isinstance(rec, str):
+        rec = json.loads(rec)
+
+    read_paths = [
+        p for p in rec["paths"]
+        if p["steps"] and p["steps"][0]["action"]["tool"] == "read_file"
+    ]
+    assert len(read_paths) == 1
+    # Branch B must see CLEAN, NOT Branch A's POLLUTED write
+    assert read_paths[0]["steps"][0]["observation"]["content"] == "CLEAN"
+
+
+def test_finish_verified_before_session_teardown():
+    """Calling finish must not mark success=True when external verifier rejects artifacts."""
+    seed = {"out.txt": "OLD"}
+    seen_live_workspace = []
+
+    def _verify_live(*, task, final_answer, steps, sandbox, worker_id):
+        ws = sandbox.get_workspace(worker_id)
+        seen_live_workspace.append(bool(ws and os.path.isdir(ws)))
+        res = sandbox.execute("read_file", {"path": "out.txt"}, worker_id=worker_id)
+        content = res.observation["content"] if res.ok else ""
+        passed = content == "FIXED"
+        return {"passed": passed, "observed": content}
+
+    # Case 1: agent cheats by calling finish without editing -> MUST fail
+    cheat_scripts = {
+        "fix out": [json.dumps({"thought": "lie", "tool": "finish",
+                                "args": {"answer": "fixed!"}})]
+    }
+    s_cheat = _make_storage([{"query": "fix out"}])
+    AgentExploreGenerator(
+        llm_serving=FakeLLMServing(cheat_scripts),
+        sandbox=CodingSandboxClient(seed_files=seed, allow_shell=False),
+        domain="coding",
+        max_steps=4,
+        max_workers=1,
+        verifier=_verify_live,
+    ).run(s_cheat.step(), input_key="query", output_key="trajectory")
+    traj_cheat = s_cheat.step().read(output_type="dataframe")["trajectory"].iloc[0]
+    if isinstance(traj_cheat, str):
+        traj_cheat = json.loads(traj_cheat)
+    assert traj_cheat["success"] is False
+    assert traj_cheat["verification"]["passed"] is False
+    assert traj_cheat["verification"]["observed"] == "OLD"
+    assert seen_live_workspace[-1] is True
+
+    # Case 2: require_verification=True without any verifier -> MUST NOT stamp success=True
+    s_req = _make_storage([{"query": "fix out"}])
+    AgentExploreGenerator(
+        llm_serving=FakeLLMServing(cheat_scripts),
+        sandbox=MockSandboxClient(),
+        domain="mock",
+        max_steps=4,
+        max_workers=1,
+        require_verification=True,
+    ).run(s_req.step(), input_key="query", output_key="trajectory")
+    traj_req = s_req.step().read(output_type="dataframe")["trajectory"].iloc[0]
+    if isinstance(traj_req, str):
+        traj_req = json.loads(traj_req)
+    assert traj_req["success"] is False
+    assert traj_req["verification"]["reason"] == "no_verifier_configured"
+
+
+def test_tree_generator_verifies_each_branch_independently():
+    """Good and bad sibling branches produce verified PASS vs FAIL DPO paths."""
+    class _GoodBadBranchLLM(LLMServingABC):
+        def generate_from_input(self, user_inputs, system_prompt=""):
+            if all("observation:" not in ui for ui in user_inputs):
+                return [
+                    json.dumps({"thought": "good fix", "tool": "write_file",
+                                "args": {"path": "ans.txt", "content": "VALID"}}),
+                    json.dumps({"thought": "bad fix", "tool": "write_file",
+                                "args": {"path": "ans.txt", "content": "BROKEN"}}),
+                ][: len(user_inputs)]
+            return [
+                json.dumps({"thought": "submit", "tool": "finish",
+                            "args": {"answer": "submitted"}})
+                for _ in user_inputs
+            ]
+
+        def start_serving(self):
+            pass
+
+        def cleanup(self):
+            pass
+
+    def _verify_ans(*, task, final_answer, steps, sandbox, worker_id):
+        r = sandbox.execute("read_file", {"path": "ans.txt"}, worker_id=worker_id)
+        return {"passed": bool(r.ok and r.observation["content"] == "VALID")}
+
+    sb = CodingSandboxClient(seed_files={"ans.txt": "INIT"}, allow_shell=False)
+    storage = _make_storage([{"query": "produce VALID"}])
+    AgentExploreTreeGenerator(
+        llm_serving=_GoodBadBranchLLM(),
+        sandbox=sb,
+        domain="coding",
+        max_depth=2,
+        branching_factor=2,
+        max_children=2,
+        max_workers=1,
+        verifier=_verify_ans,
+    ).run(storage.step(), input_key="query", output_key="tree")
+    rec = storage.step().read(output_type="dataframe")["tree"].iloc[0]
+    if isinstance(rec, str):
+        rec = json.loads(rec)
+    assert rec["num_paths"] == 2
+    assert rec["num_success_paths"] == 1
+    verdicts = sorted(p["success"] for p in rec["paths"])
+    assert verdicts == [False, True]
+
+
+def test_is_final_on_failed_tool_does_not_mark_success():
+    """ToolResult(ok=False, is_final=True) must mark success=False, not True."""
+    class _FailingFinalSandbox(SandboxClientABC):
+        def list_tools(self, domain=None):
+            return [ToolSchema(name="boom", description="terminal failure")]
+
+        def execute(self, action, params=None, *, worker_id=None, timeout=None):
+            return ToolResult(ok=False, error="fatal crash", is_final=True, code=5000)
+
+    task = "trigger fatal tool"
+    scripts = {task: [json.dumps({"thought": "run", "tool": "boom", "args": {}})]}
+    storage = _make_storage([{"query": task}])
+    AgentExploreGenerator(
+        llm_serving=FakeLLMServing(scripts),
+        sandbox=_FailingFinalSandbox(),
+        domain="mock",
+        max_steps=3,
+        max_workers=1,
+    ).run(storage.step(), input_key="query", output_key="trajectory")
+    traj = storage.step().read(output_type="dataframe")["trajectory"].iloc[0]
+    if isinstance(traj, str):
+        traj = json.loads(traj)
+    assert traj["success"] is False
+    assert traj["verification"]["reason"] == "terminal_tool_failed"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

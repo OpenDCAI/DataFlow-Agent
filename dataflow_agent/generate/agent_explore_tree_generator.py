@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -84,6 +84,8 @@ class AgentExploreTreeGenerator(OperatorABC):
         dedup_actions: bool = True,
         depth_threshold: Optional[int] = None,
         system_prompt: Optional[str] = None,
+        verifier: Optional[Callable[..., Any]] = None,
+        require_verification: bool = False,
     ):
         self.logger = get_logger()
         self.llm_serving = llm_serving
@@ -102,12 +104,16 @@ class AgentExploreTreeGenerator(OperatorABC):
         # None keeps the original uniform-branching behavior.
         self.depth_threshold = depth_threshold
         self.system_prompt = system_prompt or _DEFAULT_SYSTEM_PROMPT
-        # Borrow the linear generator's parser / truncation / catalog helpers
-        # so behavior stays consistent and we don't duplicate code.
+        self.verifier = verifier
+        self.require_verification = require_verification
+        # Borrow the linear generator's parser / truncation / catalog / verify
+        # helpers so behavior stays consistent and we don't duplicate code.
         self._lin = AgentExploreGenerator(
             llm_serving=llm_serving, sandbox=sandbox, domain=domain,
             max_observation_chars=max_observation_chars,
             validate_tool_names=validate_tool_names,
+            verifier=verifier,
+            require_verification=require_verification,
         )
 
     @staticmethod
@@ -138,7 +144,11 @@ class AgentExploreTreeGenerator(OperatorABC):
 
     # ------------------------------------------------------------------ #
     def _sample_actions(
-        self, task: str, history: str, step_idx: int
+        self,
+        task: str,
+        history: str,
+        step_idx: int,
+        system_prompt: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Ask the LLM for `branching_factor` candidate actions at this node.
 
@@ -152,7 +162,9 @@ class AgentExploreTreeGenerator(OperatorABC):
         )
         batch = [prompt] * self.branching_factor
         try:
-            responses = self.llm_serving.generate_from_input(batch, self.system_prompt)
+            responses = self.llm_serving.generate_from_input(
+                batch, system_prompt if system_prompt is not None else self.system_prompt
+            )
         except Exception as exc:  # noqa: BLE001
             self.logger.warning(f"[AgentExploreTreeGenerator] sample failed: {exc}")
             return []
@@ -173,18 +185,28 @@ class AgentExploreTreeGenerator(OperatorABC):
         return (tool, args)
 
     def _build_tree(
-        self, task: str, known_tools: Optional[set], worker_id: Optional[str]
+        self,
+        task: str,
+        known_tools: Optional[set],
+        worker_id: Optional[str],
+        system_prompt: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], int]:
         """Grow the tree for one task. Returns (root_node, executed_node_count)."""
         node_budget = {"n": 0}
+        is_stateful = bool(getattr(self.sandbox, "stateful", False))
+        warned_no_snapshot = {"done": False}
 
-        def expand(history: str, depth: int) -> Dict[str, Any]:
+        def expand(
+            history: str, depth: int, path_steps: List[Dict[str, Any]]
+        ) -> Dict[str, Any]:
             node: Dict[str, Any] = {"depth": depth, "children": []}
             if depth >= self.max_depth or node_budget["n"] >= self.max_nodes:
                 node["terminal"] = "depth_or_budget"
                 return node
 
-            candidates = self._sample_actions(task, history, depth)
+            candidates = self._sample_actions(
+                task, history, depth, system_prompt=system_prompt
+            )
             # dedup identical actions at this node
             seen: set = set()
             distinct: List[Dict[str, Any]] = []
@@ -201,65 +223,124 @@ class AgentExploreTreeGenerator(OperatorABC):
                 if len(distinct) >= child_cap:
                     break
 
-            for act in distinct:
-                if node_budget["n"] >= self.max_nodes:
-                    break
-                tool = act.get("tool")
-                args = act.get("args", {}) or {}
-                thought = act.get("thought")
-
-                if tool == _FINISH_TOOL:
-                    node["children"].append({
-                        "action": {"tool": tool, "args": args},
-                        "thought": thought,
-                        "observation": {"answer": args.get("answer")},
-                        "terminal": "finish",
-                        "success": True,
-                        "children": [],
-                    })
-                    continue
-
-                if (self.validate_tool_names and known_tools is not None
-                        and tool not in known_tools):
-                    node["children"].append({
-                        "action": {"tool": tool, "args": args},
-                        "thought": thought,
-                        "invalid_tool": True,
-                        "observation": None,
-                        "children": [],
-                    })
-                    continue
-
-                node_budget["n"] += 1
-                result: ToolResult = self.sandbox.execute(tool, args, worker_id=worker_id)
-                obs = self._lin._truncate_observation(result.observation) \
-                    if result.ok else result.observation
-                obs_str = json.dumps(obs, ensure_ascii=False) if result.ok \
-                    else f"ERROR: {result.error}"
-                child_history = (
-                    f"{history}\n[step {depth + 1}] tool={tool} "
-                    f"args={json.dumps(args, ensure_ascii=False)}\nobservation: {obs_str}"
+            has_exec_child = any(
+                act.get("tool") != _FINISH_TOOL
+                and not (
+                    self.validate_tool_names
+                    and known_tools is not None
+                    and act.get("tool") not in known_tools
                 )
-                child = {
-                    "action": {"tool": tool, "args": args},
-                    "thought": thought,
-                    "observation": obs,
-                    "ok": result.ok,
-                    "error": result.error,
-                }
-                if result.is_final:
-                    child["terminal"] = "is_final"
-                    child["success"] = True
-                    child["children"] = []
-                else:
-                    sub = expand(child_history, depth + 1)
-                    child["children"] = sub["children"]
-                    if sub.get("terminal"):
-                        child["terminal"] = sub["terminal"]
-                node["children"].append(child)
+                for act in distinct
+            )
+            snap_id: Optional[str] = None
+            if is_stateful and has_exec_child and hasattr(self.sandbox, "snapshot"):
+                snap_id = self.sandbox.snapshot(self.domain, worker_id=worker_id)
+                if (snap_id is None and len(distinct) > 1
+                        and not warned_no_snapshot["done"]):
+                    warned_no_snapshot["done"] = True
+                    self.logger.warning(
+                        "[AgentExploreTreeGenerator] stateful sandbox %s does not "
+                        "implement snapshot/restore; sibling branches share mutable state.",
+                        type(self.sandbox).__name__,
+                    )
+
+            try:
+                for act in distinct:
+                    if node_budget["n"] >= self.max_nodes:
+                        break
+                    tool = act.get("tool")
+                    args = act.get("args", {}) or {}
+                    thought = act.get("thought")
+
+                    if tool == _FINISH_TOOL:
+                        step_rec = {
+                            "thought": thought,
+                            "action": {"tool": tool, "args": args},
+                            "observation": {"answer": args.get("answer")},
+                        }
+                        verified_ok, verification = self._lin._verify_terminal(
+                            task, args.get("answer"), path_steps + [step_rec], worker_id
+                        )
+                        child_node: Dict[str, Any] = {
+                            **step_rec,
+                            "terminal": "finish",
+                            "success": verified_ok,
+                            "children": [],
+                        }
+                        if verification is not None:
+                            child_node["verification"] = verification
+                        node["children"].append(child_node)
+                        continue
+
+                    if (self.validate_tool_names and known_tools is not None
+                            and tool not in known_tools):
+                        node["children"].append({
+                            "action": {"tool": tool, "args": args},
+                            "thought": thought,
+                            "invalid_tool": True,
+                            "observation": None,
+                            "children": [],
+                        })
+                        continue
+
+                    try:
+                        node_budget["n"] += 1
+                        result: ToolResult = self.sandbox.execute(
+                            tool, args, worker_id=worker_id
+                        )
+                        obs = self._lin._truncate_observation(result.observation) \
+                            if result.ok else result.observation
+                        obs_str = json.dumps(obs, ensure_ascii=False) if result.ok \
+                            else f"ERROR: {result.error}"
+                        child_history = (
+                            f"{history}\n[step {depth + 1}] tool={tool} "
+                            f"args={json.dumps(args, ensure_ascii=False)}\nobservation: {obs_str}"
+                        )
+                        step_rec = {
+                            "action": {"tool": tool, "args": args},
+                            "thought": thought,
+                            "observation": obs,
+                            "ok": result.ok,
+                            "error": result.error,
+                        }
+                        child: Dict[str, Any] = dict(step_rec)
+                        if result.is_final:
+                            leaf_answer = (
+                                result.observation.get("answer")
+                                if isinstance(result.observation, dict)
+                                else None
+                            )
+                            verified_ok, verification = self._lin._verify_terminal(
+                                task,
+                                leaf_answer,
+                                path_steps + [step_rec],
+                                worker_id,
+                                tool_ok=result.ok,
+                            )
+                            child["terminal"] = "is_final"
+                            child["success"] = verified_ok
+                            if verification is not None:
+                                child["verification"] = verification
+                            child["children"] = []
+                        else:
+                            sub = expand(child_history, depth + 1, path_steps + [step_rec])
+                            child["children"] = sub["children"]
+                            if sub.get("terminal"):
+                                child["terminal"] = sub["terminal"]
+                        node["children"].append(child)
+                    finally:
+                        if snap_id is not None:
+                            self.sandbox.restore(
+                                self.domain, snap_id, worker_id=worker_id
+                            )
+            finally:
+                if snap_id is not None and hasattr(self.sandbox, "discard_snapshot"):
+                    self.sandbox.discard_snapshot(
+                        self.domain, snap_id, worker_id=worker_id
+                    )
             return node
 
-        root = expand(f"Task: {task}\n", 0)
+        root = expand(f"Task: {task}\n", 0, [])
         root["task"] = task
         return root, node_budget["n"]
 
@@ -290,15 +371,21 @@ class AgentExploreTreeGenerator(OperatorABC):
                 last = new_acc[-1] if new_acc else {}
                 success = bool(last.get("success"))
                 final_answer = None
-                if success and isinstance(last.get("observation"), dict):
+                if (
+                    (success or last.get("terminal") in ("finish", "is_final"))
+                    and isinstance(last.get("observation"), dict)
+                ):
                     final_answer = last["observation"].get("answer")
-                paths.append({
+                path_rec: Dict[str, Any] = {
                     "task": task,
                     "steps": steps,
                     "final_answer": final_answer,
                     "num_steps": len(steps),
                     "success": success,
-                })
+                }
+                if "verification" in last:
+                    path_rec["verification"] = last["verification"]
+                paths.append(path_rec)
                 return
             for ch in children:
                 walk(ch, new_acc)
@@ -324,7 +411,7 @@ class AgentExploreTreeGenerator(OperatorABC):
 
         tools = self._lin._list_tools()
         known_tools = {t.name for t in tools} | {_FINISH_TOOL} if tools else None
-        self.system_prompt = self.system_prompt.format(
+        system_prompt = self.system_prompt.format(
             tool_catalog=self._lin._render_tool_catalog(tools)
         ) if "{tool_catalog}" in self.system_prompt else self.system_prompt
 
@@ -340,7 +427,9 @@ class AgentExploreTreeGenerator(OperatorABC):
                 except Exception as exc:  # noqa: BLE001
                     self.logger.warning(f"[AgentExploreTreeGenerator] create_session: {exc}")
             try:
-                root, n_nodes = self._build_tree(task, known_tools, worker_id)
+                root, n_nodes = self._build_tree(
+                    task, known_tools, worker_id, system_prompt=system_prompt
+                )
             finally:
                 if session_id is not None:
                     self.sandbox.destroy_session(self.domain, worker_id=worker_id)
